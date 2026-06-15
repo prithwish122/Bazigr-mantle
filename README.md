@@ -31,6 +31,103 @@ The platform provides a complete decentralized exchange (DEX) experience with **
 
 ---
 
+## 🧠 AI Awakening — Turing Test Hackathon 2026
+
+Built for Mantle's **Turing Test Hackathon 2026 (AI Awakening)**, Bazigr pairs its on-chain DEX with an **AI market copilot** and **live exchange-grade market intelligence**. Tracks targeted:
+
+- **🤖 Agentic Wallets & Economy** — an AI agent that turns natural language into real on-chain actions on Mantle.
+- **🎮 Consumer & Viral DApps** — a gamified, shareable trading experience (scratch cards, mini-games, rewards, leaderboard) wrapped around a pro-grade live dashboard.
+- **📈 AI Trading & Strategy (data layer)** — live **Bybit** market data and order-flow feeding the agent's market context.
+
+### 🤖 Agentic Wallet — natural-language on-chain actions
+
+The agent understands intent and executes against the connected wallet on Mantle Sepolia:
+
+| You type | The agent does |
+|----------|----------------|
+| `swap 1 MNT to BAZ` | Quotes + executes the swap via the SWAP contract |
+| `send 5 BAZ to 0x…` | Builds + signs an ERC-20 transfer |
+| `bridge 10 BAZ from mantle to sepolia` | Runs the lock → switch → unlock bridge flow |
+| `show me the BTC chart` | Renders a live TradingView chart inline in chat |
+| `is this token up today?` | Answers from the **live Bybit price** of the token you're viewing |
+
+The agent is structured as **composable wallet skills** (swap · send · bridge · market) — an architecture **built to plug into the Byreal Skills CLI** and RealClaw agent-trading rails on Mantle (see [Roadmap](#-roadmap--future-features)).
+
+### 💬 Multi-provider streaming AI copilot
+
+A single OpenAI-compatible streaming layer drives four providers, with **dynamically loaded models**, live key validation, and graceful error handling:
+
+| Provider | Notes |
+|----------|-------|
+| **Groq** | Llama 3.3 70B, GPT-OSS, DeepSeek-R1, Qwen-QwQ (reasoning) |
+| **Mistral** | Mistral Large, Magistral (reasoning) |
+| **NVIDIA** | DeepSeek-R1, Llama-3.3 Nemotron via NIM |
+| **Gemini** | Gemini 2.5 Flash / Pro |
+
+- ⚡ **Token-by-token streaming** over Server-Sent Events
+- 🧩 **Real-time "thinking"** — reasoning streams into a collapsible block (structured `reasoning` fields **and** inline `<think>` parsing)
+- 📊 **Inline charts** — the model emits a `[[chart:SYMBOL]]` directive that renders a live TradingView chart in the reply
+- 🔑 **Live key status** — provider keys are validated against the provider's `/models` endpoint and surfaced as `valid / invalid / none`
+- 🛡️ **Self-healing requests** — unsupported params (e.g. `reasoning_format`) are stripped and retried automatically
+
+### 📡 Bybit API — powering the AI and the dashboard
+
+Bybit market data is the real-time backbone, used **both** in the dashboard and as the AI's market context:
+
+| Surface | Bybit endpoint |
+|---------|----------------|
+| Token search + trends (gainers / losers / top volume) | `GET /v5/market/tickers` (REST proxy) |
+| Live price / 24h stats header | `wss://stream.bybit.com/v5/public/spot` → `tickers.<symbol>` |
+| Live order-flow analytics | `wss://…/public/spot` → `publicTrade.<symbol>` |
+| Seed snapshot for order flow | `GET /v5/market/recent-trade` |
+
+The **selected token is shared** between the dashboard and the agent, so when you ask "what's the price?" the agent answers from the **live Bybit WebSocket** value you're looking at. The Mantle token (**MNT**) is the default symbol — anchored in Bybit as `$MNT`.
+
+### 📈 Real-time charts & order-flow intelligence
+
+- **TradingView Advanced Charts** bound to the selected `BYBIT:<symbol>` — full-screen on the dashboard and inline in chat.
+- **Live order-flow panel** — every Bybit trade is bucketed by USD notional into **Large / Medium / Small**, tracking buy/sell volume, net inflow, a 5-interval net-inflow bar chart, and a cumulative net-inflow curve (Recharts), updating live as trades stream.
+- **CoinGecko fundamentals** — market cap, FDV, circulating / total / max supply, rank and ATH for the selected token.
+- **Collapsible workspace** — the right task panel collapses so the chart gets full width.
+
+### 🧱 AI & Market-Data Architecture
+
+```mermaid
+graph TB
+    subgraph Client["🖥️ Dashboard + Agent (Next.js)"]
+        Search["Token Search + Trends"]
+        Chart["TradingView Charts"]
+        Flow["Order-Flow Panel (Recharts)"]
+        Chat["AI Copilot (streaming + thinking)"]
+        Ctx["Shared Selected-Token Context"]
+    end
+
+    subgraph API["⚙️ API Routes"]
+        Market["/api/market"]
+        Models["/api/models"]
+        ChatAPI["/api/chat (SSE)"]
+        CG["/api/coingecko"]
+        OF["/api/orderflow"]
+    end
+
+    subgraph Data["📡 External Data + AI"]
+        Bybit["Bybit V5 REST + WebSocket"]
+        Coin["CoinGecko"]
+        LLM["Groq · Mistral · NVIDIA · Gemini"]
+    end
+
+    Search --> Market --> Bybit
+    Chart --> Bybit
+    Flow --> OF --> Bybit
+    Chat --> ChatAPI --> LLM
+    Chat --> Models --> LLM
+    Chat --> CG
+    Ctx --> Chat
+    CG --> Coin
+```
+
+---
+
 ## 🏗️ Project Architecture
  
 ```mermaid
@@ -345,12 +442,20 @@ The **Dashboard** displays real-time information:
 ## 🏗️ Technology Stack
 
 ### Frontend
-- **Framework:** Next.js 14+ (TypeScript)
+- **Framework:** Next.js 16 (App Router, TypeScript)
 - **UI Components:** Radix UI, Tailwind CSS
-- **Animations:** Framer Motion
+- **Charts:** TradingView Advanced Charts, Recharts
+- **Animations:** Motion (Framer Motion)
 - **Wallet:** @reown/appkit (formerly WalletConnect)
 - **Web3:** wagmi, ethers.js
 - **State:** React Context API, TanStack Query
+
+### AI & Market Data
+- **LLM providers:** Groq, Mistral, NVIDIA NIM, Google Gemini (unified OpenAI-compatible layer)
+- **Streaming:** Server-Sent Events with live reasoning/"thinking" extraction
+- **Market data:** Bybit V5 REST + public WebSocket (tickers + trades)
+- **Fundamentals:** CoinGecko API
+- **Agent:** natural-language intent → on-chain swap / send / bridge skills
 
 ### Smart Contracts
 - **Language:** Solidity 0.8+
@@ -380,8 +485,14 @@ cd Bazigr
 # Install dependencies
 bun install
 
-# Set up environment variables
-cp .env.example .env.local
+# Set up environment variables (.env.local)
+#   NEXT_PUBLIC_PROJECT_ID   = Reown/WalletConnect project id (required)
+#   GROQ_API_KEY             = optional, enables Groq models
+#   MISTRAL_API_KEY          = optional, enables Mistral models
+#   NVIDIA_API_KEY           = optional, enables NVIDIA NIM models
+#   GEMINI_API_KEY           = optional, enables Gemini models
+# (At least one LLM key enables the AI copilot. Keys can also be pasted
+#  at runtime via the key panel in the chat header.)
 
 # Start development server
 bun run dev
@@ -481,13 +592,18 @@ await router.swapExactTokensForTokens(
 
 ## 📱 Supported Features
 
+- ✅ **AI Market Copilot** - Streaming chat across Groq / Mistral / NVIDIA / Gemini
+- ✅ **Agentic Wallet** - Natural-language swap / send / bridge on Mantle
+- ✅ **Live Bybit Market Data** - Token search, trends, real-time price & order flow
+- ✅ **Realtime Charts** - TradingView charts on the dashboard and inline in chat
+- ✅ **Order-Flow Analytics** - Large/Medium/Small inflow, net-flow curves
+- ✅ **CoinGecko Fundamentals** - Market cap, FDV, supply, ATH
 - ✅ **Token Swapping** - Trade BAZ ↔ WMANTLE
 - ✅ **Liquidity Provision** - Add/remove liquidity
 - ✅ **Yield Farming** - Stake LP for BAZ rewards
-- ✅ **Real-time Dashboard** - View balances & rewards
+- ✅ **Gamification** - Scratch cards, mini-games, rewards, leaderboard
 - ✅ **Mobile Responsive** - Full mobile support
 - ✅ **Wallet Integration** - Multi-wallet support
-- ✅ **Transaction Tracking** - View all transactions
 
 ---
 
@@ -514,10 +630,9 @@ await router.swapExactTokensForTokens(
 
 ## 📈 Roadmap & Future Features
 
-- 🔮 **AI DeFi Agent** - Smart recommendations for farming strategies
-- 🎮 **Mini-Games** - Play-to-earn mechanics
-- 🏆 **Leaderboard** - Competitive trading rankings
-- 🌉 **Cross-Chain Bridge** - Multi-network support
+- 🔗 **Byreal Skills CLI integration** - Register Bazigr's swap/send/bridge skills as a Byreal RealClaw agent so the wallet can act autonomously on Mantle (architecture is skills-based and integration-ready today)
+- 🪪 **ERC-8004 agent identity** - Issue each agent a reputation NFT per the hackathon standard
+- 🧠 **Autonomous strategies** - Let the agent run user-approved quant/DCA strategies on live Bybit signals
 - 💳 **Lending/Borrowing** - Additional DeFi primitives
 - 🎨 **NFT Badges** - Achievement collection
 
@@ -532,4 +647,4 @@ This project is licensed under the MIT License. See the [LICENSE](./LICENSE) fil
 **🎉 Start your DeFi journey with Bazigr today!**
 
 **Network:** Mantle Sepolia | **Chain ID:** 5003  
-**Version:** 1.0 | **Last Updated:** January 15, 2026
+**Version:** 2.0 (AI Awakening) | **Last Updated:** June 15, 2026
