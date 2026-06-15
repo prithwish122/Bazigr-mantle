@@ -3,6 +3,12 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import AI_Input_Search from "@/app/components/agent/ai-input-search"
 import { cn } from "@/app/lib/utils"
+import { useSelectedToken } from "@/app/components/dashboard/selected-token"
+import { useBybitTicker } from "@/app/hooks/use-bybit-ticker"
+import { TradingViewChart } from "@/app/components/dashboard/tradingview-chart"
+import { PROVIDER_IDS, PROVIDERS, type ProviderId } from "@/app/lib/providers"
+import { marked } from "marked"
+import { Brain, ChevronDown, KeyRound, Send, Sparkles } from "lucide-react"
 import { useWriteContract, usePublicClient } from "wagmi"
 import { useAppKitAccount } from "@reown/appkit/react"
 import tokenAbi from "@/app/contract/abi.json"
@@ -19,6 +25,44 @@ type ChatMessage = {
   id: string
   role: "user" | "assistant"
   content: string
+  thinking?: string
+  chartSymbol?: string
+  streaming?: boolean
+}
+
+function Markdown({ text }: { text: string }) {
+  const html = useMemo(() => marked.parse(text || "") as string, [text])
+  return (
+    <div
+      className="text-sm leading-relaxed prose prose-invert prose-p:my-2 prose-headings:my-2 prose-pre:bg-black/40 prose-pre:border prose-pre:border-white/10 prose-a:text-pink-400 max-w-none"
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
+  )
+}
+
+function ThinkingBlock({ text, streaming }: { text: string; streaming?: boolean }) {
+  const [open, setOpen] = useState(false)
+  useEffect(() => {
+    if (streaming) setOpen(true)
+  }, [streaming])
+  if (!text) return null
+  return (
+    <div className="mb-2 rounded-lg border border-amber-400/20 bg-amber-400/5 overflow-hidden">
+      <button
+        onClick={() => setOpen((o) => !o)}
+        className="w-full flex items-center gap-2 px-3 py-1.5 text-[11px] font-medium text-amber-300/90 hover:bg-amber-400/5"
+      >
+        <Brain className={cn("w-3.5 h-3.5", streaming && "animate-pulse")} />
+        <span>{streaming ? "Thinking…" : "Thought process"}</span>
+        <ChevronDown className={cn("w-3.5 h-3.5 ml-auto transition-transform", open && "rotate-180")} />
+      </button>
+      {open && (
+        <div className="px-3 pb-2.5 text-[12px] text-amber-100/70 whitespace-pre-wrap leading-relaxed max-h-56 overflow-y-auto border-t border-amber-400/10 pt-2">
+          {text}
+        </div>
+      )}
+    </div>
+  )
 }
 
 export default function AgentPage() {
@@ -30,7 +74,83 @@ export default function AgentPage() {
     },
   ])
   const [loading, setLoading] = useState(false)
+  const [input, setInput] = useState("")
   const listRef = useRef<HTMLDivElement>(null)
+
+  // ---- LLM provider / model selection ----
+  const [provider, setProvider] = useState<ProviderId>("groq")
+  const [model, setModel] = useState<string>("")
+  const [models, setModels] = useState<string[]>(PROVIDERS.groq.fallbackModels)
+  const [apiKey, setApiKey] = useState<string>("")
+  const [showSettings, setShowSettings] = useState(false)
+  const [keyInfo, setKeyInfo] = useState<{
+    hasKey: boolean
+    keyValid: boolean | null
+    keySource: string
+    checking: boolean
+  }>({ hasKey: false, keyValid: null, keySource: "none", checking: true })
+
+  // hydrate saved provider/model/key
+  useEffect(() => {
+    try {
+      const p = localStorage.getItem("bazigr:provider") as ProviderId | null
+      const m = localStorage.getItem("bazigr:model")
+      const k = localStorage.getItem("bazigr:apiKey")
+      if (p && PROVIDERS[p]) setProvider(p)
+      if (m) setModel(m)
+      if (k) setApiKey(k)
+    } catch {}
+  }, [])
+
+  // load + validate models when provider (or key) changes (debounced for typing)
+  useEffect(() => {
+    let alive = true
+    setKeyInfo((k) => ({ ...k, checking: true }))
+    const t = setTimeout(() => {
+      const key = apiKey ? `&key=${encodeURIComponent(apiKey)}` : ""
+      fetch(`/api/models?provider=${provider}${key}`)
+        .then((r) => r.json())
+        .then((j) => {
+          if (!alive) return
+          if (j?.models?.length) {
+            setModels(j.models)
+            setModel((cur) => {
+              if (cur && j.models.includes(cur)) return cur
+              const preferred = PROVIDERS[provider].fallbackModels.find((m: string) =>
+                j.models.includes(m),
+              )
+              return preferred ?? j.models[0]
+            })
+          }
+          setKeyInfo({
+            hasKey: !!j?.hasKey,
+            keyValid: j?.keyValid ?? null,
+            keySource: j?.keySource ?? "none",
+            checking: false,
+          })
+        })
+        .catch(() => alive && setKeyInfo((k) => ({ ...k, checking: false })))
+    }, 350)
+    return () => {
+      alive = false
+      clearTimeout(t)
+    }
+  }, [provider, apiKey])
+
+  // persist selections
+  useEffect(() => {
+    try {
+      localStorage.setItem("bazigr:provider", provider)
+      if (model) localStorage.setItem("bazigr:model", model)
+      localStorage.setItem("bazigr:apiKey", apiKey)
+    } catch {}
+  }, [provider, model, apiKey])
+
+  // auto-scroll to newest message
+  useEffect(() => {
+    listRef.current?.scrollTo({ top: listRef.current.scrollHeight, behavior: "smooth" })
+  }, [messages])
+
   const [openCongrats, setOpenCongrats] = useState(false)
   const [reward, setReward] = useState<number>(() => Math.floor(Math.random() * 10) + 1)
   const [canClaim, setCanClaim] = useState(false)
@@ -38,6 +158,26 @@ export default function AgentPage() {
   const { address, isConnected } = useAppKitAccount()
   const { writeContractAsync } = useWriteContract()
   const publicClient = usePublicClient()
+
+  // Live market awareness — agent knows the token the user is viewing on the dashboard
+  const { symbol: marketSymbol } = useSelectedToken()
+  const { ticker: marketTicker } = useBybitTicker(marketSymbol)
+  const marketBase = marketSymbol.replace(/USDT$/, "")
+  const marketContext =
+    marketTicker && marketTicker.lastPrice != null
+      ? {
+          symbol: marketSymbol,
+          base: marketBase,
+          price: marketTicker.lastPrice,
+          changePct24h:
+            marketTicker.price24hPcnt != null ? marketTicker.price24hPcnt * 100 : null,
+          high24h: marketTicker.highPrice24h,
+          low24h: marketTicker.lowPrice24h,
+          volume24h: marketTicker.volume24h,
+          turnover24h: marketTicker.turnover24h,
+          source: "Bybit live",
+        }
+      : null
 
   const TOKEN_ADDRESS = useMemo(() => (
     "0x0e4D19ac0ed1CAa536A90C9bb06B6167F1341AFF" as `0x${string}`
@@ -927,63 +1067,283 @@ export default function AgentPage() {
     }
 
     setLoading(true)
+    const assistantId = crypto.randomUUID()
+    setMessages((prev) => [
+      ...prev,
+      { id: assistantId, role: "assistant", content: "", thinking: "", streaming: true },
+    ])
+
+    const CHART_RE = /\[\[chart:([A-Za-z0-9]+)\]\]/
+    let contentAcc = ""
+    let thinkAcc = ""
+
+    const apply = () => {
+      const cm = contentAcc.match(CHART_RE)
+      let chartSymbol = cm ? cm[1].toUpperCase() : undefined
+      if (chartSymbol && !/USD[TC]?$/.test(chartSymbol)) chartSymbol += "USDT"
+      const visible = contentAcc.replace(/\[\[chart:[A-Za-z0-9]+\]\]/g, "").trim()
+      setMessages((prev) =>
+        prev.map((x) =>
+          x.id === assistantId ? { ...x, content: visible, thinking: thinkAcc, chartSymbol } : x,
+        ),
+      )
+    }
+
     try {
-      const res = await fetch("/api/agent", {
+      const res = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ messages: messages.concat(userMsg).map(({ role, content }) => ({ role, content })) }),
+        body: JSON.stringify({
+          provider,
+          model,
+          messages: messages.concat(userMsg).map(({ role, content }) => ({ role, content })),
+          market: marketContext,
+          apiKey: apiKey || undefined,
+        }),
       })
-      const data = await res.json()
-      const botMsg: ChatMessage = { id: crypto.randomUUID(), role: "assistant", content: data.text ?? "…" }
-      setMessages((prev) => [...prev, botMsg])
-    } catch (e) {
-      const errMsg: ChatMessage = {
-        id: crypto.randomUUID(),
-        role: "assistant",
-        content: "Sorry, I ran into an error. Please try again.",
+      if (!res.body) throw new Error("No response stream")
+
+      const reader = res.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ""
+      while (true) {
+        const { value, done } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+        const lines = buffer.split("\n")
+        buffer = lines.pop() ?? ""
+        for (const raw of lines) {
+          const line = raw.trim()
+          if (!line.startsWith("data:")) continue
+          const data = line.slice(5).trim()
+          if (!data) continue
+          let evt: any
+          try {
+            evt = JSON.parse(data)
+          } catch {
+            continue
+          }
+          if (evt.t === "think") thinkAcc += evt.d
+          else if (evt.t === "content") contentAcc += evt.d
+          else if (evt.t === "error") contentAcc += (contentAcc ? "\n\n" : "") + `⚠️ ${evt.d}`
+          apply()
+        }
       }
-      setMessages((prev) => [...prev, errMsg])
+    } catch (e: any) {
+      contentAcc = contentAcc || "Sorry, I ran into an error. Please try again."
+      apply()
     } finally {
+      setMessages((prev) => prev.map((x) => (x.id === assistantId ? { ...x, streaming: false } : x)))
       setLoading(false)
     }
   }
 
+  const submit = () => {
+    const t = input.trim()
+    if (!t || loading) return
+    setInput("")
+    sendMessage(t)
+  }
+
+  // graceful, at-a-glance key status
+  const keyStatus = keyInfo.checking
+    ? { label: "checking…", text: "text-white/40", chip: "bg-white/10 border-white/10", dot: "bg-white/40" }
+    : keyInfo.keyValid === true
+      ? {
+          label: `key ✓${keyInfo.keySource === "user" ? " (yours)" : ""}`,
+          text: "text-emerald-400",
+          chip: "bg-emerald-400/10 border-emerald-400/30",
+          dot: "bg-emerald-400",
+        }
+      : keyInfo.hasKey && keyInfo.keyValid === false
+        ? { label: "key invalid", text: "text-red-400", chip: "bg-red-400/10 border-red-400/30", dot: "bg-red-400" }
+        : keyInfo.hasKey
+          ? { label: "key set", text: "text-emerald-400/80", chip: "bg-emerald-400/10 border-emerald-400/20", dot: "bg-emerald-400/80" }
+          : { label: "no key", text: "text-amber-400", chip: "bg-amber-400/10 border-amber-400/30", dot: "bg-amber-400" }
+
   return (
     <div className="w-full">
       <div
-        className={cn("backdrop-blur-xl bg-black/30 border border-white/10 rounded-2xl", "min-h-[70vh] flex flex-col")}
+        className={cn("backdrop-blur-xl bg-black/30 border border-white/10 rounded-2xl", "h-[78vh] flex flex-col overflow-hidden")}
       >
-        {/* Heading */}
-        <div className="px-5 py-4 border-b border-white/10">
-          <h1 className="text-lg font-semibold text-center">Agent</h1>
-        </div>
+        {/* Heading + controls */}
+        <div className="px-5 py-3 border-b border-white/10 flex items-center justify-between gap-3 flex-wrap">
+          <div className="flex items-center gap-2.5">
+            <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-pink-500 to-purple-500 flex items-center justify-center">
+              <Sparkles className="w-4 h-4 text-white" />
+            </div>
+            <h1 className="text-base font-semibold">Bazigr Agent</h1>
+            {marketContext && (
+              <span className="hidden sm:flex items-center gap-1.5 text-[11px] px-2.5 py-1 rounded-full bg-white/10 border border-white/10">
+                <span className="w-1.5 h-1.5 rounded-full bg-green-400 animate-pulse" />
+                <span className="text-white/60">Watching</span>
+                <span className="font-semibold text-white">{marketContext.base}</span>
+                <span
+                  className={cn(
+                    "tabular-nums",
+                    (marketContext.changePct24h ?? 0) >= 0 ? "text-green-400" : "text-red-400",
+                  )}
+                >
+                  {(marketContext.changePct24h ?? 0) >= 0 ? "▲" : "▼"}
+                  {Math.abs(marketContext.changePct24h ?? 0).toFixed(2)}%
+                </span>
+              </span>
+            )}
+          </div>
 
-        {/* Messages */}
-        <div ref={listRef} className="flex-1 overflow-y-auto p-4 space-y-3">
-          {messages.map((m) => (
-            <div
-              key={m.id}
+          <div className="flex items-center gap-2">
+            <select
+              value={provider}
+              onChange={(e) => setProvider(e.target.value as ProviderId)}
+              className="bg-black/40 border border-white/10 rounded-lg px-2 py-1.5 text-xs text-white focus:outline-none focus:border-white/30 cursor-pointer"
+            >
+              {PROVIDER_IDS.map((id) => (
+                <option key={id} value={id} className="bg-neutral-900">
+                  {PROVIDERS[id].label}
+                </option>
+              ))}
+            </select>
+            <select
+              value={model}
+              onChange={(e) => setModel(e.target.value)}
+              className="max-w-[180px] bg-black/40 border border-white/10 rounded-lg px-2 py-1.5 text-xs text-white focus:outline-none focus:border-white/30 cursor-pointer truncate"
+            >
+              {models.map((mm) => (
+                <option key={mm} value={mm} className="bg-neutral-900">
+                  {mm}
+                </option>
+              ))}
+            </select>
+            <button
+              onClick={() => setShowSettings((s) => !s)}
+              title="API key settings"
               className={cn(
-                "max-w-[80%] px-4 py-3 rounded-xl border border-white/10",
-                m.role === "user" ? "ml-auto bg-white/20 text-white" : "mr-auto bg-white/10 text-white/90",
+                "h-8 pl-2 pr-2.5 rounded-lg border flex items-center gap-1.5 transition-colors",
+                keyStatus.chip,
+                keyStatus.text,
               )}
             >
-              <div
-                className="text-sm leading-relaxed prose prose-invert max-w-none"
-                dangerouslySetInnerHTML={{ __html: m.content }}
+              <KeyRound className="w-3.5 h-3.5" />
+              <span className={cn("w-1.5 h-1.5 rounded-full", keyStatus.dot, keyInfo.checking && "animate-pulse")} />
+              <span className="text-[11px] font-medium hidden sm:inline">{keyStatus.label}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* API key panel */}
+        {showSettings && (
+          <div className="px-5 py-2.5 border-b border-white/10 bg-black/20 space-y-1.5">
+            <div className="flex items-center gap-2">
+              <KeyRound className="w-4 h-4 text-white/40 shrink-0" />
+              <input
+                type="password"
+                value={apiKey}
+                onChange={(e) => setApiKey(e.target.value)}
+                placeholder={`${PROVIDERS[provider].label} API key — optional, overrides server key (stored locally)`}
+                className="flex-1 bg-white/5 border border-white/10 rounded-md px-3 py-1.5 text-xs text-white placeholder:text-white/30 focus:outline-none focus:border-white/30"
               />
+              {apiKey && (
+                <button
+                  onClick={() => setApiKey("")}
+                  className="text-[11px] text-white/40 hover:text-white shrink-0 px-1"
+                >
+                  clear
+                </button>
+              )}
+              <a
+                href={PROVIDERS[provider].docsUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="text-xs text-pink-400 hover:underline shrink-0"
+              >
+                Get key →
+              </a>
             </div>
-          ))}
-          {loading && (
-            <div className="mr-auto max-w-[60%] px-4 py-3 rounded-xl border border-white/10 bg-white/10 text-white/90">
-              <p className="text-sm">Thinking…</p>
-            </div>
+            <p className={cn("text-[11px] pl-6", keyStatus.text)}>
+              {keyInfo.checking
+                ? "Checking key…"
+                : keyInfo.keyValid === true
+                  ? `${PROVIDERS[provider].label} key is valid${keyInfo.keySource === "server" ? " (from server env)" : ""} — you're good to go.`
+                  : keyInfo.hasKey && keyInfo.keyValid === false
+                    ? `This ${PROVIDERS[provider].label} key was rejected (401). Paste a valid one.`
+                    : keyInfo.hasKey
+                      ? `${PROVIDERS[provider].label} key detected.`
+                      : `No ${PROVIDERS[provider].label} key found. Add ${PROVIDERS[provider].envKey} on the server, or paste one here.`}
+            </p>
+          </div>
+        )}
+
+        {/* Messages */}
+        <div ref={listRef} className="flex-1 overflow-y-auto px-4 py-5 space-y-4">
+          {messages.map((m) =>
+            m.role === "user" ? (
+              <div key={m.id} className="flex justify-end">
+                <div className="max-w-[80%] px-4 py-2.5 rounded-2xl rounded-br-md bg-gradient-to-br from-pink-500/30 to-purple-500/20 border border-white/10 text-white text-sm whitespace-pre-wrap">
+                  {m.content}
+                </div>
+              </div>
+            ) : (
+              <div key={m.id} className="flex justify-start">
+                <div className="max-w-[88%] w-full">
+                  <div className="flex items-center gap-1.5 mb-1 text-[11px] text-white/40">
+                    <Sparkles className="w-3 h-3 text-pink-400" /> Agent
+                  </div>
+                  <div className="px-4 py-3 rounded-2xl rounded-tl-md bg-white/[0.06] border border-white/10">
+                    <ThinkingBlock text={m.thinking ?? ""} streaming={m.streaming && !m.content} />
+                    {m.content ? (
+                      <div className="inline">
+                        <Markdown text={m.content} />
+                        {m.streaming && (
+                          <span className="inline-block w-1.5 h-3.5 ml-0.5 bg-pink-400 animate-pulse align-middle" />
+                        )}
+                      </div>
+                    ) : m.streaming && !m.thinking ? (
+                      <div className="flex gap-1 py-1">
+                        <span className="w-1.5 h-1.5 rounded-full bg-white/40 animate-bounce [animation-delay:-0.3s]" />
+                        <span className="w-1.5 h-1.5 rounded-full bg-white/40 animate-bounce [animation-delay:-0.15s]" />
+                        <span className="w-1.5 h-1.5 rounded-full bg-white/40 animate-bounce" />
+                      </div>
+                    ) : null}
+                    {m.chartSymbol && (
+                      <div className="mt-3 h-[280px] rounded-xl overflow-hidden border border-white/10 bg-black/30">
+                        <TradingViewChart symbol={m.chartSymbol} />
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ),
           )}
         </div>
 
-        {/* Input */}
-        <div className="px-4 pb-4">
-          <AI_Input_Search onSubmit={sendMessage} placeholder="Type your question and press Enter…" />
+        {/* Composer */}
+        <div className="px-4 pb-4 pt-1 border-t border-white/10">
+          <div className="flex items-end gap-2 rounded-2xl border border-white/10 bg-white/5 px-3 py-2 focus-within:border-white/25 transition-colors">
+            <textarea
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault()
+                  submit()
+                }
+              }}
+              rows={1}
+              placeholder="Ask anything · 'swap 1 MNT to BAZ' · 'show me the BTC chart'"
+              className="flex-1 resize-none bg-transparent text-sm text-white placeholder:text-white/30 focus:outline-none max-h-32 py-1.5"
+            />
+            <button
+              onClick={submit}
+              disabled={!input.trim() || loading}
+              className="shrink-0 w-9 h-9 rounded-xl bg-gradient-to-br from-pink-500 to-purple-500 flex items-center justify-center disabled:opacity-40 hover:opacity-90 transition"
+            >
+              <Send className="w-4 h-4 text-white" />
+            </button>
+          </div>
+          <p className="text-[10px] text-white/30 mt-1.5 px-1">
+            Powered by {PROVIDERS[provider].label}
+            {model ? ` · ${model}` : ""} · live market-aware · not financial advice
+          </p>
         </div>
       </div>
       {/* Scratch modal after successful actions */}
